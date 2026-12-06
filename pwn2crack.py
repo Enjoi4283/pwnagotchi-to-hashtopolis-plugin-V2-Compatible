@@ -13,10 +13,12 @@ import pwnagotchi.ui.fonts as fonts
 # This is the main plugin class.
 class Pwn2Crack(plugins.Plugin):
     __author__ = 'me@CyberGladius.com'
-    __version__ = '1.0.2'
+    __version__ = '1.1.0'
     __license__ = 'GPL3'
     __description__ = 'This Pwnagotchi plugin will evaluate captured handshakes from pcap files, clean and convert complete handshakes to Hashcat-compatible 22000 hashes, and then create a new hashlist within Hashtopolis.'
-    hcxtools_version_supported = '6.2.7' # Working as 11/2023, later version will not work on Pwnagotchi 1.5.5 because the OS is too old to support OpenSSL 3.0 EVP API.
+    # Minimum acceptable hcxtools version. The original plugin pinned an exact
+    # string match to 6.2.7, which silently disabled it on any newer build.
+    hcxtools_version_min = (6, 2, 7)
 
     """
       Pwn2Crack aims to streamline a Red Teamer or PenTester process from handshake capture to cracking passwords.
@@ -82,10 +84,16 @@ class Pwn2Crack(plugins.Plugin):
             return
         # Test if the binary 'hcxpcaptool' is on the required version.
         # If not, we cannot use this plugin. So we will disable it and report an error in the log.
-        hcxtoolsVersion = os.popen('/usr/bin/hcxpcapngtool --version').read().split(' ')[1].split('\n')[0]
-        logging.debug('[Pwn2Crack] The binary "hcxpcapngtool" is on version ' + hcxtoolsVersion + '. The required version is ' + self.hcxtools_version_supported + '.')
-        if hcxtoolsVersion != self.hcxtools_version_supported:
-            logging.error('[Pwn2Crack] The binary "hcxpcapngtool" is not on the required version. Please install the "hcxtools" package.')
+        version_output = os.popen('/usr/bin/hcxpcapngtool --version').read()
+        try:
+            hcxtoolsVersion = version_output.split(' ')[1].split('\n')[0]
+            parts = tuple(int(x) for x in hcxtoolsVersion.split('.')[:3])
+        except (IndexError, ValueError):
+            logging.error('[Pwn2Crack] Could not parse the hcxpcapngtool version from: ' + version_output.strip())
+            return
+        logging.debug('[Pwn2Crack] The binary "hcxpcapngtool" is on version ' + hcxtoolsVersion + '. Required minimum is ' + '.'.join(str(x) for x in self.hcxtools_version_min) + '.')
+        if parts < self.hcxtools_version_min:
+            logging.error('[Pwn2Crack] hcxpcapngtool ' + hcxtoolsVersion + ' is older than the required minimum. Please update the "hcxtools" package.')
             return
         # All checks passed. Enable the plugin.
         logging.debug('[Pwn2Crack] All Tests passed. Enabling the plugin.')
@@ -100,13 +108,17 @@ class Pwn2Crack(plugins.Plugin):
 
         with self.lock:
             # Set the hash output file name.
-            # Create a string from the filename, and remove the .pcap extension, add a underscore, add the first 6 charaters of the access_point, and add the .22000 extension.
-            # Pwnagotchi stores pcaps as "<AP-ESSID>_<AP-BSSID>.pcap". In some environments, you will have a AP mesh network with multiple APs sharing the same ESSID, different BSSIDs, and all using the same pasword.
-            # So we will use the first 6 charaters of the AP's BSSID, since most mesh APs will all be made by the same vendor, and will have the same first 6 charaters of the BSSID. This allows us to wrap all the hashes relaterd to one password into one file.
-            self.hash_output_filename = str(filename.split('.')[0])
-            # Remove the last six charaters of "self.hash_output_filename".
-            self.hash_output_filename = self.hash_output_filename[:-6]
-            self.hash_output_filename = self.hash_output_filename + '.22000'
+            # Pwnagotchi stores pcaps as "<AP-ESSID>_<AP-BSSID>.pcapng". Mesh APs share an
+            # ESSID and password but have different BSSIDs, so keying the hashlist on the
+            # ESSID bundles all hashes for one password into one file and one hashlist.
+            # Filenames are <ESSID>_<BSSID>.pcapng. Cut at the underscore before the
+            # BSSID so every capture of a network maps to one stable hashlist name.
+            # A fixed -6 slice truncated short names inconsistently and split a single
+            # network across several hashlists.
+            base_name = str(filename.split('/')[-1].split('.')[0])
+            if '_' in base_name:
+                base_name = base_name.rsplit('_', 1)[0]
+            self.hash_output_filename = base_name + '.22000'
             self.hash_output_filename_wordlist = self.hash_output_filename + '.wordlist'
             # Check if the the hashes have already been uploaded to Hashtopolis. If yes, then we will not convert the pcap file to a hashcat 22000 hash.
             # Check if "self.hash_output_filename + '.uploaded'" exists in "self.config['bettercap']['handshakes']" folder.
@@ -194,146 +206,221 @@ class Pwn2Crack(plugins.Plugin):
                 HTAccess.upload_wordlist_to_hashtopolis(self.config['bettercap']['handshakes'] + '/' + filename, self.options['htserver'], self.options['accesskey'])
 
 class HTAccess:
-    __description__ = 'This class contains functions to access Hashtopolis using the APIv1.'
+    __description__ = 'This class contains functions to access Hashtopolis using the APIv2.'
 
-    # Upload the hash to Hashtopolis using the API function.
+    # APIv2 is JSON:API over a JWT bearer token. Everything below assumes the
+    # hashlist format is WPA (1) and the hashtype is hashcat 22000.
+    API_TIMEOUT = 30
+
+    @staticmethod
+    def _auth_headers(accesskey):
+        return {
+            "Authorization": "Bearer " + accesskey,
+            "Content-Type": "application/vnd.api+json",
+            "Accept": "application/vnd.api+json",
+        }
+
+    @staticmethod
+    def _post_json(url, accesskey, payload):
+        """POST a JSON:API document. Returns (status_code, response_text).
+        Never raises on HTTP error status - the caller inspects the code."""
+        try:
+            response = requests.post(url, data=json.dumps(payload),
+                                     headers=HTAccess._auth_headers(accesskey),
+                                     timeout=HTAccess.API_TIMEOUT)
+        except requests.exceptions.RequestException as error:
+            logging.error('[Pwn2Crack] The request to Hashtopolis failed. Check the server URL and token.')
+            logging.debug(error)
+            return None, str(error)
+        return response.status_code, response.text
+
+    @staticmethod
+    def _api_base(htserver):
+        # Strip a trailing slash so we never build '//api/v2'.
+        return htserver.rstrip('/')
+
+    # Convert a .22000 file into a new hashlist, in one APIv2 create call.
     def upload_hash_to_hashtopolis(hashfile, htserver, accesskey, hashisSecret, useBrain, brainFeatures, numhashtoupload):
-        # Set the hashlist name to hashfile but remove leading path and trailing .22000 extension.
+        # One hashlist per capture file, so the list name identifies the AP/ESSID.
+        # Hashtopolis also refuses duplicate names, which keeps re-captures from
+        # piling up new lists for the same network.
         hashlist_name = str(hashfile.split('/')[-1].split('.')[0])
+        api_base = HTAccess._api_base(htserver)
 
-        # Set Hashtopolis APIv1 URL.
-        ht_api_url = htserver + '/api/user.php'
-
-        # Read every line in the file, and remove any duplicate lines. Then put the lines back into a string variable.
+        # Read, de-duplicate and optionally truncate the hash lines.
         with open(hashfile, 'r') as file:
             hashlist = file.readlines()
-            # if numhashtoupload is greater than 0, then only read the first numhashtoupload lines of the sorted unique list.
-            if numhashtoupload > 0:
-                hashlist = sorted(set(hashlist))[:numhashtoupload]
-            else:
-                hashlist = sorted(set(hashlist))
-            # Take the hashlist variable, and put it back into a one string variable.
-            hash = ''.join(hashlist)
-        # Encode the hash variable to base64.
-        hash = base64.b64encode(hash.encode()).decode()
-
-        # Create a JSON object with all the required information.
-        # Example submit new Hashlist JSON.
-        # {
-        # "section": "hashlist",
-        # "request": "createHashlist",
-        # "name": "API Hashlist",
-        # "isSalted": false,
-        # "isSecret": true,
-        # "isHexSalt": false,
-        # "separator": ":",
-        # "format": 0,
-        # "hashtypeId": 22000,
-        # "accessGroupId": 1,
-        # "data": "$(base64 -w 0 hash.hc22000)",
-        # "useBrain": false,
-        # "brainFeatures": 0,
-        # "accessKey": "mykey"
-        # }
-        request_json_data = {
-        "section": "hashlist",
-        "request": "createHashlist",
-        "name": "%s" % hashlist_name,
-        "isSalted": False,
-        "isSecret": hashisSecret,
-        "isHexSalt": False,
-        "separator": ":",
-        "format": 0,
-        "hashtypeId": 22000,
-        "accessGroupId": 1,
-        "data": "%s" % hash,
-        "useBrain": useBrain,
-        "brainFeatures":  brainFeatures,
-        'accessKey': "%s" % accesskey
-        }
-        request_json_data = json.dumps(request_json_data)
-        # Make a POST web request to Hashtopolis using APIv1 to submit the new hashlist wih 'Content-Type: application/json' header.
-        # If the request is successful, then Hashtopolis will return a JSON object with the new hashlist ID.
-        # Example: {"section":"hashlist","request":"createHashlist","response":"OK","hashlistId":198}
-        # If the request is not successful, then Hashtopolis will return a JSON object with an error message.
-        # Example: {"section":"hashlist","request":"createHashlist","response":"ERROR","message":"Invalid hashlist format!"}
-        try:
-            request = requests.post(ht_api_url, data=request_json_data, headers={'Content-Type': 'application/json'})
-        except requests.exceptions.ConnectionError as error_code:
-            # If the request fails, send the returned error message to the log.
-            logging.error('[Pwn2Crack] The request to Hashtopolis failed. Check the Hashtopolis server URL and API key.')
-            logging.debug(error_code)
+        hashlist = sorted(set(line for line in hashlist if line.strip()))
+        if numhashtoupload > 0:
+            hashlist = hashlist[:numhashtoupload]
+        if not hashlist:
+            logging.error('[Pwn2Crack] The hash file is empty. Nothing to upload - FILE: ' + hashfile)
             return
-        # Check if the request was successful and the hashlist ID was returned.
-        if request.status_code == 200 and 'hashlistId' in request.text:
-            logging.debug('[Pwn2Crack] The hashlist was uploaded to Hashtopolis.')
-            # Rename the file to filename + '.uploaded' to indicate the file has been uploaded to Hashtopolis.
+        hash_count = len(hashlist)
+        hash_data = ''.join(hashlist)
+
+        # APIv2 takes the hashes base64-encoded as sourceData with sourceType paste.
+        request_json_data = {
+            "data": {
+                "type": "hashlist",
+                "attributes": {
+                    "name": hashlist_name,
+                    "format": 1,            # 1 = WPA/hc22000
+                    "hashTypeId": 22000,
+                    "hashCount": hash_count,
+                    "separator": ":",
+                    "isSecret": bool(hashisSecret),
+                    "isHexSalt": False,
+                    "isSalted": False,
+                    "accessGroupId": 1,
+                    "notes": "Uploaded by pwn2crack from " + str(hashfile.split('/')[-1]),
+                    "useBrain": bool(useBrain),
+                    "brainFeatures": int(brainFeatures),
+                    "isArchived": False,
+                    "sourceType": "paste",
+                    "sourceData": base64.b64encode(hash_data.encode()).decode(),
+                },
+            }
+        }
+
+        # Create the hashlist directly. There is no pre-flight GET: listing hashlists
+        # has proven unreliable on some deployments, while create/append are solid.
+        # A 409 on create means the network already has a list, so append to it.
+        request_json_data['data']['attributes']['hashCount'] = hash_count
+        request_json_data['data']['attributes']['name'] = hashlist_name
+        status_code, response_text = HTAccess._post_json(api_base + '/api/v2/ui/hashlists', accesskey, request_json_data)
+
+        # The list may exist even though the lookup above did not find it (lookup can
+        # fail transiently). A 409 on create means the name is taken, so fall back to
+        # appending into whichever list owns that name.
+        if status_code == 409:
+            logging.debug('[Pwn2Crack] Hashlist "'
+                          + hashlist_name + '" already exists. Appending instead.')
+            existing_id = HTAccess._find_hashlist_id(api_base, accesskey, hashlist_name)
+            if existing_id is None:
+                logging.error('[Pwn2Crack] Hashlist "'
+                              + hashlist_name + '" exists but its id could not be read. FILE: ' + hashfile)
+                return
+            new_hashes = HTAccess._filter_unknown_hashes(api_base, accesskey, existing_id, hashlist)
+            if not new_hashes:
+                logging.debug('[Pwn2Crack] All hashes already present in "' + hashlist_name + '". FILE: ' + hashfile)
+                os.rename(hashfile, hashfile + '.uploaded')
+                return
+            append_code, append_text = HTAccess._append_hashes(api_base, accesskey, existing_id, new_hashes)
+            if append_code in (200, 204):
+                logging.info('[Pwn2Crack] Added ' + str(len(new_hashes)) + ' hash(es) to existing hashlist "' + hashlist_name + '". FILE: ' + hashfile)
+                os.rename(hashfile, hashfile + '.uploaded')
+            else:
+                logging.error('[Pwn2Crack] Could not append to "' + hashlist_name + '". Status: ' + str(append_code))
+                logging.error('[Pwn2Crack] Response: ' + str(append_text)[:500])
+            return
+
+        # APIv2 returns 201 Created with {"data": {"id": <hashlistId>, ...}}.
+        if status_code == 201 and '"id"' in response_text:
+            logging.info('[Pwn2Crack] Created hashlist "' + hashlist_name + '" with ' + str(hash_count) + ' hash(es). FILE: ' + hashfile)
             os.rename(hashfile, hashfile + '.uploaded')
-        # If the request fails, send the returned error message to the log.
-        if request.status_code != 200 or 'hashlistId' not in request.text:
-            logging.error('[Pwn2Crack] The hashlist was not uploaded to Hashtopolis.')
-            logging.error('[Pwn2Crack] Status Code: ' + str(request.status_code))
-            logging.error('[Pwn2Crack] Request Data: ' + str(request.text) + ' -- ' + str(hashfile))
-            logging.error('[Pwn2Crack] Request Json Data: ' + str(request_json_data))
+        else:
+            logging.error('[Pwn2Crack] The hashlist "'
+                          + hashlist_name + '" could not be created.')
+            logging.error('[Pwn2Crack] Status Code: ' + str(status_code))
+            logging.error('[Pwn2Crack] Response: ' + str(response_text)[:500] + ' -- ' + str(hashfile))
+
+    @staticmethod
+    def _find_hashlist_id(api_base, accesskey, name, page_size=1000):
+        """Return the id of the hashlist called <name>, or None if it does not exist.
+
+        Pages through the collection with the smallest query string that the server
+        accepts. Fancy include/filter parameters have returned 400 on this deployment,
+        so the name match is done locally instead.
+        """
+        url = api_base + '/api/v2/ui/hashlists?page%5Bsize%5D=' + str(page_size)
+        try:
+            response = requests.get(url, headers=HTAccess._auth_headers(accesskey),
+                                    timeout=HTAccess.API_TIMEOUT)
+        except requests.exceptions.RequestException as error:
+            logging.error('[Pwn2Crack] Could not list hashlists.')
+            logging.debug(error)
+            return None
+        if response.status_code != 200:
+            logging.error('[Pwn2Crack] Listing hashlists failed. Status: ' + str(response.status_code))
+            logging.debug('[Pwn2Crack] Response: ' + response.text[:300])
+            return None
+        try:
+            body = response.json()
+        except ValueError:
+            logging.error('[Pwn2Crack] Hashtopolis returned unparsable JSON while listing hashlists.')
+            return None
+        for item in body.get('data', []):
+            if item.get('attributes', {}).get('name') == name:
+                return item.get('id')
+        return None
+
+    @staticmethod
+    def _filter_unknown_hashes(api_base, accesskey, hashlist_id, hash_lines):
+        """Drop hashes Hashtopolis already holds in this hashlist, by hash field only."""
+        # WPA/hc22000 line layout: WPA*TYPE*PMKID/MIC*MAC_AP*MAC_STA*ESSID*ANONCE*EAPOL*MESSAGEPAIR
+        # The hash value is field 3 (index 2). Query by that so we compare like with like.
+        wanted = {}
+        for line in hash_lines:
+            parts = line.strip().split('*')
+            if len(parts) > 2:
+                wanted[parts[2]] = line.strip()
+        if not wanted:
+            return [line.strip() for line in hash_lines]
+        url = api_base + '/api/v2/ui/hashlists/' + str(hashlist_id) + '/hashes'
+        try:
+            response = requests.get(url, headers=HTAccess._auth_headers(accesskey),
+                                    timeout=HTAccess.API_TIMEOUT)
+            if response.status_code != 200:
+                # Cannot de-duplicate - send everything, Hashtopolis tolerates repeats.
+                return [line.strip() for line in hash_lines]
+            for item in response.json().get('data', []):
+                value = item.get('attributes', {}).get('hash')
+                if isinstance(value, str):
+                    wanted.pop(value, None)
+        except (requests.exceptions.RequestException, ValueError) as error:
+            logging.debug(error)
+            return [line.strip() for line in hash_lines]
+        return list(wanted.values())
+
+    @staticmethod
+    def _append_hashes(api_base, accesskey, hashlist_id, hash_lines):
+        """Add bare hash lines to an existing hashlist (JSON:API 'add hashes' relation)."""
+        payload = {"data": [{"type": "hash", "attributes": {"hash": line}} for line in hash_lines]}
+        url = api_base + '/api/v2/ui/hashlists/' + str(hashlist_id) + '/relationships/hashes'
+        return HTAccess._post_json(url, accesskey, payload)
 
     def upload_wordlist_to_hashtopolis(wordlistfile, htserver, accesskey):
-        # Set Hashtopolis APIv1 URL.
-        ht_api_url = htserver + '/api/user.php'
-        # Set the wordlist name to wordlistfile but remove leading path and trailing .wordlist extension.
+        ht_api_url = HTAccess._api_base(htserver) + '/api/v2/ui/files'
         wordlist_name = wordlistfile.split('/')[-1].split('.')[0]
-        # Read every line in the file, and remove any duplicate lines. Then put the lines back into one string variable, then base64 encode it.
+
         with open(wordlistfile, 'r') as file:
-            wordlist = file.readlines()
-            wordlist = sorted(set(wordlist))
-            # Take the wordlist variable, and put it back into a one string variable.
-            wordlist = ''.join(wordlist)
-        # Encode the wordlist variable to base64.
-        wordlist = base64.b64encode(wordlist.encode()).decode()
-
-        # Create a JSON object with all the required information.
-        # Example submit new Hashlist JSON.
-        # {
-        # "section": "file",
-        # "request": "addFile",
-        # "filename": "api_test_inline.txt",
-        # "fileType": 0,
-        # "source": "inline",
-        # "accessGroupId": 1,
-        # "data": "MTIzNA0KNTY3OA0KcGFzc3dvcmQNCmFiYw==",
-        # "accessKey": "mykey"
-        # }
-        request_json_data = {
-        "section": "file",
-        "request": "addFile",
-        "filename": "%s" % wordlist_name,
-        "fileType": 0,
-        "source": "inline",
-        "accessGroupId": 1,
-        "data": "%s" % wordlist,
-        'accessKey': "%s" % accesskey
-        }
-        request_json_data = json.dumps(request_json_data)
-        # Make a POST web request to Hashtopolis using APIv1 to submit the new wordlist file wih 'Content-Type: application/json' header.
-        # If the request is successful, then Hashtopolis will return a JSON object with the new wordlist ID.
-        # Example: { "section": "file", "request": "addFile", "response": "OK" }
-        # If the request is not successful, then Hashtopolis will return a JSON object with an error message.
-        # Example: {"section":"file","request":"addFile","response":"ERROR","message":"Invalid file format!"}
-        try:
-            request = requests.post(ht_api_url, data=request_json_data, headers={'Content-Type': 'application/json'})
-        except requests.exceptions.ConnectionError as error_code:
-            # If the request fails, send the returned error message to the log.
-            logging.error('[Pwn2Crack] The request to Hashtopolis failed. Check the Hashtopolis server URL and API key.')
-            logging.debug(error_code)
+            wordlist = sorted(set(line for line in file if line.strip()))
+        if not wordlist:
+            logging.error('[Pwn2Crack] The wordlist is empty. Nothing to upload - FILE: ' + wordlistfile)
             return
-        # Check if the responce was successful and the and the response was 'OK'.
-        if request.status_code == 200 and 'OK' in request.text:
-            logging.debug('[Pwn2Crack] The wordlist was uploaded to Hashtopolis.')
-            # Rename the file to filename + '.uploaded' to indicate the file has been uploaded to Hashtopolis.
-            os.rename(wordlistfile, wordlistfile + '.uploaded')
-        # If the request fails, send the returned error message to the log.
-        if request.status_code != 200 or 'OK' not in request.text:
-            logging.error('[Pwn2Crack] The wordlist was not uploaded to Hashtopolis.')
-            logging.error('[Pwn2Crack] Status Code: ' + str(request.status_code))
-            logging.error('[Pwn2Crack] Request Data: ' + str(request.text) + ' -- ' + str(wordlistfile))
-            logging.error('[Pwn2Crack] Request Json Data: ' + str(request_json_data))
+        wordlist_data = ''.join(wordlist)
 
+        request_json_data = {
+            "data": {
+                "type": "file",
+                "attributes": {
+                    "filename": wordlist_name,
+                    "isSecret": False,
+                    "fileType": 0,          # 0 = wordlist
+                    "accessGroupId": 1,
+                    "sourceType": "inline",
+                    "sourceData": base64.b64encode(wordlist_data.encode()).decode(),
+                },
+            }
+        }
+
+        status_code, response_text = HTAccess._post_json(ht_api_url, accesskey, request_json_data)
+
+        if status_code == 201 and '"id"' in response_text:
+            logging.info('[Pwn2Crack] The wordlist was uploaded to Hashtopolis. FILE: ' + wordlistfile)
+            os.rename(wordlistfile, wordlistfile + '.uploaded')
+        else:
+            logging.error('[Pwn2Crack] The wordlist was not uploaded to Hashtopolis.')
+            logging.error('[Pwn2Crack] Status Code: ' + str(status_code))
+            logging.error('[Pwn2Crack] Response: ' + str(response_text)[:500] + ' -- ' + str(wordlistfile))

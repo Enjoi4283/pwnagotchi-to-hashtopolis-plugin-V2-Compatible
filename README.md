@@ -107,3 +107,89 @@ T --> V[Log error];
 X --> V[Log error];
 ```
 #
+
+# Fork Changes (v1.1.0)
+
+This fork fixes four defects that prevented reliable operation against a live
+Hashtopolis APIv2 server.
+
+## hcxtools version gate
+
+The plugin pinned an exact version string:
+
+```python
+hcxtools_version_supported = '6.2.7'
+if hcxtoolsVersion != self.hcxtools_version_supported:
+    return
+```
+
+Any other build - 6.3.5, a distro backport, a newer release on a modern OS -
+caused a single log line and permanent silence. Replaced with a minimum
+comparison, so 6.2.7 still works and anything newer is accepted:
+
+```python
+hcxtools_version_min = (6, 2, 7)
+if parts < self.hcxtools_version_min:
+    return
+```
+
+The original install instructions below are therefore optional reading, not a
+requirement. If your OS supports newer hcxtools, use it.
+
+## Hashlist naming
+
+Names were derived by slicing six characters off the end of the filename:
+
+```python
+self.hash_output_filename = self.hash_output_filename[:-6]
+```
+
+A capture named `PLUSNET38C3P5_047056ae4b69.pcapng` became
+`PLUSNET38C3P5_047056.22000`. The next capture of the same network produced a
+different truncated name again, so one network spread across several hashlists
+and dedupe could never match. Names are now cut at the underscore before the
+BSSID, giving one stable name per network: `PLUSNET38C3P5.22000`.
+
+## Dedupe and append
+
+Upstream had no lookup and no append path: every capture created a new hashlist,
+and re-captures either duplicated or failed.
+
+`GET /api/v2/ui/hashlists` was observed returning `400` to `python-requests`
+while a browser received `200` for the same URL with the same token, so
+lookup-based dedupe cannot be trusted. Uploads now POST directly:
+
+- `201` - created, file marked `.uploaded`
+- `409` - name taken, so append to the existing list
+- anything else - log status and body, leave the file for retry
+
+The append path uses `/api/v2/ui/hashlists/{id}/relationships/hashes` and
+compares on the hash value (field 3 of the 22000 line) rather than the whole
+line, because the same password captured twice yields different lines with an
+identical hash.
+
+Note: the create path is verified end to end. The `409` append branch is written
+against the OpenAPI contract but has not been exercised against a live
+duplicate, so treat it as untested until it has seen one real re-capture.
+
+## Config placement
+
+The sample config below uses dotted keys, which is fine at the top level of
+`config.toml`. If they end up after another table header, TOML binds them to
+that table and the plugin never loads. Prefer an explicit table:
+
+```toml
+[main.plugins.pwn2crack]
+enabled = true
+htserver = "http://192.168.1.10:8085"
+accesskey = "<Hashtopolis API token>"
+hashisSecret = false
+useBrain = false
+brainFeatures = 0
+genwordlist = false
+uploadwordlist = false
+numhashtoupload = 0
+```
+
+`numhashtoupload = 0` uploads every extracted hash. A non-zero value truncates
+after sorting.
